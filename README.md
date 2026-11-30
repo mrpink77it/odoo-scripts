@@ -17,12 +17,6 @@ Scripts for installing, updating, and optimizing Odoo Community Edition.
 * **[OCA (Odoo Community Association)](https://odoo-community.org/):** An international non-profit organization that promotes collaborative development of Odoo features and supports the growth of the global community by maintaining thousands of tested, vendor-independent module repositories.
 * **[Odoo Italia (odoo-italia.org)](https://www.odoo-italia.org/):** The reference association for the Italian market. It plays a key role in bringing together the national community, promoting Italian tax regulations (such as electronic invoicing and VAT registers), coordinating localization, and sharing best practices for adopting Odoo in Italian companies.
 
-## Quick Start
-
-Run the installer directly with a single command as `root` (or via `sudo`):
-
-```bash
-bash <(curl -fsSL [https://raw.githubusercontent.com/mrpink77it/odoo-scripts/main/start.sh](https://raw.githubusercontent.com/mrpink77it/odoo-scripts/main/start.sh))
 
 ---
 
@@ -59,3 +53,10 @@ Benchmarking script for PostgreSQL and Odoo.
 * **Built-in Benchmark:**
   * Runs transactional database tests via `pgbench` (measuring Transactions Per Second - TPS).
   * Runs HTTP stress tests on port `8069` via `ab` (Apache Bench) to verify worker responsiveness.
+## Quick Start
+
+Run the installer directly with a single command as `root` (or via `sudo`):
+
+```bash
+bash <(curl -fsSL [https://raw.githubusercontent.com/mrpink77it/odoo-scripts/main/start.sh](https://raw.githubusercontent.com/mrpink77it/odoo-scripts/main/start.sh))
+ 
