@@ -52,4 +52,3 @@ Benchmarking script for PostgreSQL and Odoo.
 * **Built-in Benchmark:**
   * Runs transactional database tests via `pgbench` (measuring Transactions Per Second - TPS).
   * Runs HTTP stress tests on port `8069` via `ab` (Apache Bench) to verify worker responsiveness.
-
