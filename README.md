@@ -59,4 +59,3 @@ Run the installer directly with a single command as `root` (or via `sudo`):
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/mrpink77it/odoo-scripts/main/start.sh)
- 
