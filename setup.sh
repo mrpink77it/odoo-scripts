@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# ODOO + OCA INSTALLER ubuntu >= 20 / debian >= 11 / WSL2 
+# ODOO + OCA INSTALLER ubuntu >= 20 / debian >= 11 / WSL2
 # ==============================================================================
 
 set -e
@@ -47,6 +47,7 @@ PYTHON_CMD="$VENV_DIR/bin/python3"
 OE_CONFIG="/etc/odoo.conf"
 BACKUP_SCRIPT="/opt/odoo_backup.sh"
 NPM_GUIDE="/opt/guida_npm_odoo.txt"
+SERVICE_FILE="/etc/systemd/system/odoo.service"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OCA_LIST_FILE="$SCRIPT_DIR/oca.txt"
@@ -67,7 +68,7 @@ fi
 # ==============================================================================
 generate_oca_txt() {
     echo -e "\n${BLUE}>>> Automatically generating 'oca.txt' file (GitHub API)...${NC}"
-    python3 - << EOF
+    python3 - << EOF || true
 import urllib.request
 import json
 output_txt = "$OCA_LIST_FILE"
@@ -79,7 +80,7 @@ while True:
     url = f"https://api.github.com/orgs/OCA/repos?per_page={per_page}&page={page}"
     try:
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
             if not data: break
             for r in data:
@@ -105,6 +106,112 @@ EOF
 }
 
 # ==============================================================================
+# SHARED FUNCTION: NPM GUIDE + HEALTH CHECK + FINAL SUMMARY
+# ==============================================================================
+run_post_install_checks() {
+    echo -e "\n${BLUE}>>> [6] Generating and displaying Nginx Proxy Manager (NPM) guide...${NC}"
+    cat << 'EOF' > "$NPM_GUIDE"
+========================================================================
+NGINX PROXY MANAGER (NPM) CONFIGURATION GUIDE WITH ODOO
+========================================================================
+Since Odoo is configured with "proxy_mode = True", it is optimized to
+run behind a Reverse Proxy.
+
+Log in to the Nginx Proxy Manager UI and create a new "Proxy Host":
+
+--- DETAILS TAB ---
+1. Domain Names: your.domain.com
+2. Scheme: http
+3. Forward Hostname / IP: <LOCAL IP OF THE ODOO SERVER>
+4. Forward Port: 8069
+5. Cache Assets: ENABLED
+6. Block Common Exploits: ENABLED
+7. Websockets Support: ENABLED (Essential)
+
+--- CUSTOM LOCATIONS TAB ---
+To ensure Longpolling/Websockets work properly (live notifications):
+- Click "Add location"
+- Location: /websocket/
+- Scheme: http
+- Forward Hostname / IP: <LOCAL IP OF THE ODOO SERVER>
+- Forward Port: 8072
+
+Click the gear icon (Advanced) on this location:
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection "Upgrade";
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Real-IP $remote_addr;
+
+--- ADVANCED TAB (Global) ---
+Enter this in the "Custom Nginx Configuration" field:
+client_max_body_size 200m;
+proxy_read_timeout 720s;
+proxy_connect_timeout 720s;
+proxy_send_timeout 720s;
+========================================================================
+EOF
+
+    cat "$NPM_GUIDE"
+    read -p "Press [ENTER] to continue with Odoo ports and API health check..."
+
+    echo -e "\n${BLUE}>>> [7] Starting Odoo ports and API verification...${NC}"
+
+    MAX_ATTEMPTS=30
+    ATTEMPT=0
+
+    while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+        if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069 | grep -E -q "200|302|301"; then
+            break
+        fi
+        sleep 1
+        ((ATTEMPT++))
+    done
+
+    echo -e "\n${BLUE}======================================================================${NC}"
+    echo -e "${GREEN}                    VERIFICATION AND HEALTH CHECK RESULT              ${NC}"
+    echo -e "${BLUE}======================================================================${NC}"
+
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069 || echo "000")
+    if [ "$HTTP_CODE" -eq 200 ] || [ "$HTTP_CODE" -eq 302 ] || [ "$HTTP_CODE" -eq 301 ]; then
+        echo -e "Odoo HTTP Port (8069)    : ${GREEN}ONLINE (HTTP $HTTP_CODE)${NC}"
+    else
+        echo -e "Odoo HTTP Port (8069)    : ${RED}OFFLINE or IN ERROR (HTTP $HTTP_CODE)${NC}"
+    fi
+
+    HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069/web/health || echo "000")
+    DB_SELECTOR_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069/web/database/selector || echo "000")
+
+    if [ "$HEALTH_CODE" -eq 200 ]; then
+        echo -e "Health API (/web/health) : ${GREEN}OK (HTTP 200)${NC}"
+    elif [ "$DB_SELECTOR_CODE" -eq 200 ] || [ "$DB_SELECTOR_CODE" -eq 302 ]; then
+        echo -e "Web Interface API (/web) : ${GREEN}OK (HTTP $DB_SELECTOR_CODE)${NC}"
+    else
+        echo -e "Web Interface API        : ${YELLOW}NOT RESPONDING YET OR INITIALIZING${NC}"
+    fi
+
+    JSON_RPC_STATUS=$(curl -s -X POST -H "Content-Type: application/json" \
+      -d '{"jsonrpc": "2.0", "method": "call", "params": {}, "id": 1}' \
+      http://127.0.0.1:8069/jsonrpc | jq -r '.jsonrpc' 2>/dev/null || echo "error")
+
+    if [ "$JSON_RPC_STATUS" = "2.0" ]; then
+        echo -e "JSON-RPC API (/jsonrpc)  : ${GREEN}ACTIVE AND OPERATIONAL${NC}"
+    else
+        echo -e "JSON-RPC API (/jsonrpc)  : ${YELLOW}CHECK IN PROGRESS / NON-STANDARD RESPONSE${NC}"
+    fi
+
+    echo -e "${BLUE}======================================================================${NC}"
+    read -p "Press [ENTER] to view the final completion message..."
+
+    echo -e "\n${GREEN}======================================================================${NC}"
+    echo -e "${GREEN}Operation completed successfully!${NC}"
+    echo -e "Odoo version ${GREEN}${OE_VERSION:-N/A}${NC} is up and reachable at: ${BLUE}http://127.0.0.1:8069${NC}"
+    echo -e "The Nginx Proxy Manager guide has been saved to: $NPM_GUIDE"
+    echo -e "${GREEN}======================================================================${NC}"
+}
+
+# ==============================================================================
 # 0. EXISTING INSTALLATION CHECK & AUTOMATIC UPDATE (Port 8069)
 # ==============================================================================
 if ss -tlnp 2>/dev/null | grep -q ":8069" || netstat -tuln 2>/dev/null | grep -q ":8069" || curl -s http://127.0.0.1:8069 >/dev/null 2>&1; then
@@ -112,22 +219,18 @@ if ss -tlnp 2>/dev/null | grep -q ":8069" || netstat -tuln 2>/dev/null | grep -q
     echo -e "${YELLOW}⚠️  Active Odoo installation detected on port 8069!${NC}"
     echo -e "${YELLOW}======================================================================${NC}"
     read -p "Do you want to update your Odoo installation? (yes/no): " UPDATE_CHOICE
-    
+
     if [[ "$UPDATE_CHOICE" =~ ^([yY][eE][sS]|[yY]|[sS][iI]|[sS])$ ]]; then
         echo -e "\n${BLUE}>>> [1/6] Updating system packages (apt update & dist-upgrade)...${NC}"
-        apt update && apt dist-upgrade -y
+        apt-get update && apt-get dist-upgrade -y
         read -p "Press [ENTER] to proceed with stopping the Odoo service..."
 
         echo -e "\n${BLUE}>>> [2/6] Stopping existing Odoo service...${NC}"
         systemctl stop odoo || true
-
-        # Terminate any leftover odoo-bin processes running in the background
         pkill -f "odoo-bin" || true
-        
-        # Force-free port 8069 if occupied by leftover processes
         fuser -k 8069/tcp 2>/dev/null || true
         sleep 2
-        
+
         if [ -d "$OE_HOME_EXT/.git" ]; then
             OE_VERSION=$(git -C "$OE_HOME_EXT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "18.0")
         else
@@ -167,7 +270,7 @@ if ss -tlnp 2>/dev/null | grep -q ":8069" || netstat -tuln 2>/dev/null | grep -q
                             sudo -u "$OE_USER" ln -sfn "$MODULE_DIR" "$CUSTOM_ADDONS_DIR/$(basename "$MODULE_DIR")"
                         fi
                     done
-                    
+
                     if [ -f "$TARGET_DIR/requirements.txt" ]; then
                         echo -e "  -> Updating Python dependencies for ${GREEN}$REPO_NAME${NC}..."
                         sudo -u "$OE_USER" "$PIP_CMD" install -r "$TARGET_DIR/requirements.txt" >/dev/null 2>&1 || true
@@ -185,48 +288,41 @@ if ss -tlnp 2>/dev/null | grep -q ":8069" || netstat -tuln 2>/dev/null | grep -q
         fi
 
         # ==============================================================================
-# 5/6. UPDATE VIA SYSTEMD DAEMON (-u all) & LOG MONITORING
-# ==============================================================================
-echo -e "\n${BLUE}>>> [5/6] Configuring and running update via systemd (with -u all)...${NC}"
-touch /var/log/odoo/odoo.log
-chown "$OE_USER:$OE_USER" /var/log/odoo/odoo.log
+        # 5/6. UPDATE VIA SYSTEMD DAEMON (-u all) & LOG MONITORING
+        # ==============================================================================
+        echo -e "\n${BLUE}>>> [5/6] Configuring and running update via systemd (with -u all)...${NC}"
+        mkdir -p /var/log/odoo
+        touch /var/log/odoo/odoo.log
+        chown -R "$OE_USER:$OE_USER" /var/log/odoo
 
-# Temporary modification of the systemd service file to include the -u all option
-SERVICE_FILE="/etc/systemd/system/odoo.service"
-if grep -q " -u all" "$SERVICE_FILE"; then
-    # Already present
-    true
-else
-    # Appends -u all at the end of the ExecStart line
-    sed -i "s|ExecStart=\(.*\)|ExecStart=\1 -u all|" "$SERVICE_FILE"
-fi
+        if [ -f "$SERVICE_FILE" ]; then
+            if ! grep -q " -u all" "$SERVICE_FILE"; then
+                sed -i "s|ExecStart=\(.*\)|ExecStart=\1 -u all|" "$SERVICE_FILE"
+            fi
+            systemctl daemon-reload
+            systemctl restart odoo
+        fi
 
-systemctl daemon-reload
-systemctl restart odoo
+        echo -e "\n${GREEN}✔ Odoo service started in update mode (-u all) via systemd daemon.${NC}"
+        echo -e "${YELLOW}======================================================================${NC}"
+        echo -e "${YELLOW}  RECENT LOGS (Press [ENTER] to continue to production restore)      ${NC}"
+        echo -e "${YELLOW}======================================================================${NC}"
+        tail -n 30 /var/log/odoo/odoo.log 2>/dev/null || true
+        read -p "Press [ENTER] when the module update in the log has finished..."
 
-echo -e "\n${GREEN}✔ Odoo service started in update mode (-u all) via systemd daemon.${NC}"
-echo -e "${YELLOW}======================================================================${NC}"
-echo -e "${YELLOW}  REAL-TIME LOG MONITORING (Press [Ctrl+C] to exit the log)          ${NC}"
-echo -e "${YELLOW}======================================================================${NC}"
+        # ==============================================================================
+        # 6/6. RESTORING PRODUCTION MODE (Removing -u all)
+        # ==============================================================================
+        echo -e "\n${BLUE}>>> [6/6] Update finished: Restoring production mode...${NC}"
+        if [ -f "$SERVICE_FILE" ]; then
+            sed -i "s| -u all||" "$SERVICE_FILE"
+            systemctl daemon-reload
+            systemctl restart odoo
+        fi
 
-# Show real-time log tail (so the user can monitor progress)
-tail -f /var/log/odoo/odoo.log || true
-
-# ==============================================================================
-# 6/6. RESTORING PRODUCTION MODE (Removing -u all)
-# ==============================================================================
-echo -e "\n${BLUE}>>> [6/6] Update finished: Restoring production mode...${NC}"
-read -p "Press [ENTER] to remove the -u all option from the daemon and restart Odoo in production..."
-
-# Removes -u all from the ExecStart line in the systemd file
-sed -i "s| -u all||" "$SERVICE_FILE"
-
-systemctl daemon-reload
-systemctl restart odoo
-
-echo -e "${GREEN}======================================================================${NC}"
-echo -e "${GREEN}✔ Odoo service restored and restarted in PRODUCTION mode!${NC}"
-echo -e "${GREEN}======================================================================${NC}"
+        echo -e "${GREEN}✔ Odoo service restored and restarted in PRODUCTION mode!${NC}"
+        run_post_install_checks
+        exit 0
     fi
 fi
 
@@ -239,7 +335,7 @@ echo -e "${BLUE}================================================================
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y sudo curl wget locales tzdata keyboard-configuration python3 python3-pip jq
+apt-get install -y sudo curl wget locales tzdata keyboard-configuration python3 python3-pip jq psmisc
 
 echo -e "\n${YELLOW}>>> Generating system Locales (UTF-8)...${NC}"
 sed -i '/en_US.UTF-8 UTF-8/s/^# //' /etc/locale.gen
@@ -304,8 +400,8 @@ calculate_tuning() {
     [ $PG_SHARED_BUFFERS -lt 128 ] && PG_SHARED_BUFFERS=128
     PG_EFFECTIVE_CACHE=$(( (TOTAL_RAM_MB * 3) / 4 ))
     ODOO_WORKERS=$(( (TOTAL_CPUs * 2) + 1 ))
-    LIMIT_MEMORY_SOFT=2147483648  # 2 GB
-    LIMIT_MEMORY_HARD=2684354560  # 2.5 GB
+    LIMIT_MEMORY_SOFT=2147483648
+    LIMIT_MEMORY_HARD=2684354560
 }
 calculate_tuning
 
@@ -347,14 +443,14 @@ fi
 # ==============================================================================
 # 2. USERS AND POSTGRESQL TUNING
 # ==============================================================================
-if ! id -u "$OE_USER" > /dev/null 2>&1; then 
+if ! id -u "$OE_USER" > /dev/null 2>&1; then
     useradd -m -U -r -d "$OE_HOME" -s /bin/bash "$OE_USER"
 fi
 
 mkdir -p "$CUSTOM_ADDONS_DIR" "$OCA_REPOS_DIR"
 chown -R "$OE_USER:$OE_USER" "$OE_HOME"
 
-PG_VERSION=$(pg_lsclusters -h | awk '{print $1}')
+PG_VERSION=$(pg_lsclusters -h | awk '{print $1}' | head -n 1)
 if [ -n "$PG_VERSION" ]; then
     PG_CONF_FILE="/etc/postgresql/$PG_VERSION/main/postgresql.conf"
     if [ -f "$PG_CONF_FILE" ]; then
@@ -376,7 +472,7 @@ else
     cd "$OE_HOME_EXT" && sudo -u "$OE_USER" git pull origin "$OE_VERSION"
 fi
 
-if [ ! -d "$VENV_DIR" ]; then 
+if [ ! -d "$VENV_DIR" ]; then
     sudo -u "$OE_USER" python3 -m venv "$VENV_DIR"
 fi
 sudo -u "$OE_USER" "$PIP_CMD" install --upgrade pip wheel setuptools >/dev/null
@@ -452,7 +548,6 @@ EOF
 chown "$OE_USER:$OE_USER" "$OE_CONFIG"
 chmod 640 "$OE_CONFIG"
 
-# --- LOGROTATE ---
 cat <<EOF > /etc/logrotate.d/odoo
 /var/log/odoo/*.log {
     daily
@@ -465,7 +560,6 @@ cat <<EOF > /etc/logrotate.d/odoo
 }
 EOF
 
-# --- BACKUP SCRIPT ---
 cat <<EOF > "$BACKUP_SCRIPT"
 #!/bin/bash
 BACKUP_DIR="/opt/odoo_backups"
@@ -492,8 +586,7 @@ echo "Backup completed."
 EOF
 chmod +x "$BACKUP_SCRIPT"
 
-# --- SYSTEMD SERVICE ---
-cat <<EOF > /etc/systemd/system/odoo.service
+cat <<EOF > "$SERVICE_FILE"
 [Unit]
 Description=Odoo Server
 Requires=postgresql.service
@@ -520,108 +613,6 @@ systemctl enable odoo
 systemctl start odoo
 
 # ==============================================================================
-# 6. NGINX PROXY MANAGER (NPM) GUIDE
+# 6 & 7. NPM GUIDE + PORT & API HEALTH CHECK
 # ==============================================================================
-cat << 'EOF' > "$NPM_GUIDE"
-========================================================================
-NGINX PROXY MANAGER (NPM) CONFIGURATION GUIDE WITH ODOO
-========================================================================
-Since Odoo is configured with "proxy_mode = True", it is optimized to
-run behind a Reverse Proxy.
-
-Log in to the Nginx Proxy Manager UI and create a new "Proxy Host":
-
---- DETAILS TAB ---
-1. Domain Names: your.domain.com
-2. Scheme: http
-3. Forward Hostname / IP: <LOCAL IP OF THE ODOO SERVER>
-4. Forward Port: 8069
-5. Cache Assets: ENABLED
-6. Block Common Exploits: ENABLED
-7. Websockets Support: ENABLED (Essential)
-
---- CUSTOM LOCATIONS TAB ---
-To ensure Longpolling/Websockets work properly (live notifications):
-- Click "Add location"
-- Location: /websocket/
-- Scheme: http
-- Forward Hostname / IP: <LOCAL IP OF THE ODOO SERVER>
-- Forward Port: 8072
-
-Click the gear icon (Advanced) on this location:
-proxy_set_header Upgrade $http_upgrade;
-proxy_set_header Connection "Upgrade";
-proxy_set_header X-Forwarded-Host $host;
-proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-proxy_set_header X-Forwarded-Proto $scheme;
-proxy_set_header X-Real-IP $remote_addr;
-
---- ADVANCED TAB (Global) ---
-Enter this in the "Custom Nginx Configuration" field:
-client_max_body_size 200m;
-proxy_read_timeout 720s;
-proxy_connect_timeout 720s;
-proxy_send_timeout 720s;
-========================================================================
-EOF
-
-# ==============================================================================
-# 7. ODOO PORTS AND API VERIFICATION & TESTING (With pauses for readability)
-# ==============================================================================
-echo -e "\n${BLUE}>>> Starting Odoo ports and API verification...${NC}"
-
-MAX_ATTEMPTS=30
-ATTEMPT=0
-SERVICE_UP=false
-
-while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
-    if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069 | grep -E -q "200|302|301"; then
-        SERVICE_UP=true
-        break
-    fi
-    sleep 1
-    ((ATTEMPT++))
-done
-
-echo -e "\n${BLUE}======================================================================${NC}"
-echo -e "${GREEN}                    VERIFICATION AND HEALTH CHECK RESULT              ${NC}"
-echo -e "${BLUE}======================================================================${NC}"
-
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069 || echo "000")
-if [ "$HTTP_CODE" -eq 200 ] || [ "$HTTP_CODE" -eq 302 ]; then
-    echo -e "Odoo HTTP Port (8069)    : ${GREEN}ONLINE (HTTP $HTTP_CODE)${NC}"
-else
-    echo -e "Odoo HTTP Port (8069)    : ${RED}OFFLINE or IN ERROR (HTTP $HTTP_CODE)${NC}"
-fi
-
-HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069/web/health || echo "000")
-DB_SELECTOR_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8069/web/database/selector || echo "000")
-
-if [ "$HEALTH_CODE" -eq 200 ]; then
-    echo -e "Health API (/web/health) : ${GREEN}OK (HTTP 200)${NC}"
-elif [ "$DB_SELECTOR_CODE" -eq 200 ] || [ "$DB_SELECTOR_CODE" -eq 302 ]; then
-    echo -e "Web Interface API (/web) : ${GREEN}OK (HTTP $DB_SELECTOR_CODE)${NC}"
-else
-    echo -e "Web Interface API        : ${YELLOW}NOT RESPONDING YET OR INITIALIZING${NC}"
-fi
-
-JSON_RPC_STATUS=$(curl -s -X POST -H "Content-Type: application/json" \
-  -d '{"jsonrpc": "2.0", "method": "call", "params": {}, "id": 1}' \
-  http://127.0.0.1:8069/jsonrpc | jq -r '.jsonrpc' 2>/dev/null || echo "error")
-
-if [ "$JSON_RPC_STATUS" = "2.0" ]; then
-    echo -e "JSON-RPC API (/jsonrpc)  : ${GREEN}ACTIVE AND OPERATIONAL${NC}"
-else
-    echo -e "JSON-RPC API (/jsonrpc)  : ${YELLOW}CHECK IN PROGRESS / NON-STANDARD RESPONSE${NC}"
-fi
-
-echo -e "${BLUE}======================================================================${NC}"
-read -p "Press [ENTER] to view the final completion message..."
-
-echo -e "\n${GREEN}======================================================================${NC}"
-echo -e "${GREEN}Installation completed successfully!${NC}"
-echo -e "Odoo version ${GREEN}$OE_VERSION${NC} is up and reachable at: ${BLUE}http://127.0.0.1:8069${NC}"
-echo -e "The Nginx Proxy Manager guide has been saved to: $NPM_GUIDE"
-echo -e "${GREEN}======================================================================${NC}"
-read -p "Press [ENTER] to exit the script..."
-```[cite: 2]
+run_post_install_checks
