@@ -38,7 +38,7 @@ Manages the entire installation lifecycle, module synchronization, and system up
 
 ---
 
-## `toosl/odoo_optimizer.sh`
+## `tools/odoo_optimizer.sh`
 
 Benchmarking script for PostgreSQL and Odoo.
 
